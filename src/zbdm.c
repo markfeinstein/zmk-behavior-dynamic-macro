@@ -23,6 +23,7 @@
 #include <dt-bindings/zmk/hid_usage_pages.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/keycode_state_changed.h>
+#include <zmk/events/zbdm_state_changed.h>
 #include <zmk/keys.h>
 
 #include "zbdm.h"
@@ -117,6 +118,27 @@ static atomic_ptr_t cleanup_thread;
 // not then become part of the new recording.
 static atomic_t raised_event_depth;
 static atomic_ptr_t raised_event_thread;
+
+static atomic_t zbdm_state_recording;
+static atomic_t zbdm_state_playing;
+static atomic_t zbdm_state_slot;
+
+static void raise_zbdm_state_changed_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    raise_zmk_zbdm_state_changed_for_slot(atomic_get(&zbdm_state_recording),
+                                          atomic_get(&zbdm_state_playing),
+                                          atomic_get(&zbdm_state_slot));
+}
+
+K_WORK_DEFINE(raise_zbdm_state_changed_work, raise_zbdm_state_changed_work_handler);
+
+static void submit_zbdm_state_changed(bool is_recording, bool is_playing, uint8_t slot) {
+    atomic_set(&zbdm_state_recording, is_recording);
+    atomic_set(&zbdm_state_playing, is_playing);
+    atomic_set(&zbdm_state_slot, slot);
+    k_work_submit(&raise_zbdm_state_changed_work);
+}
 
 static bool in_generated_event(void) {
     return atomic_get(&raised_event_depth) &&
@@ -521,6 +543,7 @@ static int stop_recording_locked(bool persist) {
     uint8_t slot = recording_slot;
     recording = false;
     atomic_set(&recording_active, 0);
+    submit_zbdm_state_changed(false, playback_active, slot);
     ZBDM_LOG_DBG("Stopped dynamic macro recording slot %u with %u events", slot, slots[slot].len);
 
     return persist ? save_slot_tracked(slot) : 0;
@@ -588,6 +611,7 @@ static int zbdm_record(uint32_t slot) {
     recording_slot = slot;
     recording = true;
     atomic_set(&recording_active, 1);
+    submit_zbdm_state_changed(true, playback_active, slot);
 
     ZBDM_LOG_DBG("Started dynamic macro recording slot %u", slot);
     k_mutex_unlock(&zbdm_lock);
