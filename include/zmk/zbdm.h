@@ -87,6 +87,9 @@ int zmk_zbdm_cancel(void);
 /** Return whether a recording is active. Thread context only. */
 bool zmk_zbdm_is_recording(void);
 
+/** Optional split-peripheral status hook invoked for each resolved command. */
+void zmk_zbdm_status_mirror(uint32_t command, bool is_recording);
+
 /** Return whether playback or its final cleanup is active. Thread context only. */
 bool zmk_zbdm_is_playing(void);
 

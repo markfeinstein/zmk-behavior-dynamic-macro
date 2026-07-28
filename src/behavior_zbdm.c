@@ -20,6 +20,12 @@
 
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
+__weak void zmk_zbdm_status_mirror(uint32_t command, bool is_recording)
+{
+    ARG_UNUSED(command);
+    ARG_UNUSED(is_recording);
+}
+
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
 
 #if ZBDM_RUNTIME_ENABLED
@@ -133,8 +139,9 @@ static int on_zbdm_pressed(struct zmk_behavior_binding *binding,
         LOG_WRN("Dynamic macro command %s (slot %u) failed: %d", command_name(binding->param1),
                 binding->param2, ret);
     }
+    zmk_zbdm_status_mirror(binding->param1, zmk_zbdm_is_recording());
 #else
-    LOG_WRN("Ignoring dynamic macro command %u on split peripheral", binding->param1);
+    zmk_zbdm_status_mirror(binding->param1, false);
 #endif
 
     // The key press was consumed by this behavior regardless of the internal
@@ -154,7 +161,7 @@ static int on_zbdm_released(struct zmk_behavior_binding *binding,
 static const struct behavior_driver_api behavior_zbdm_driver_api = {
     .binding_pressed = on_zbdm_pressed,
     .binding_released = on_zbdm_released,
-    .locality = BEHAVIOR_LOCALITY_CENTRAL,
+    .locality = BEHAVIOR_LOCALITY_GLOBAL,
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
     .parameter_metadata = &metadata,
 #endif // IS_ENABLED(CONFIG_ZMK_BEHAVIOR_METADATA)
