@@ -259,6 +259,8 @@ static void test_failed_save_backoff_survives_other_slot_activity(void) {
     wait_for_save_calls(1);
     CHECK(save_observations[1].slot == 1);
     CHECK(zbdm_test_slot_save_pending(0));
+    // Backend callback entry precedes persistence completion; wait for the worker to clear it.
+    wait_for_slot_saved(1);
     CHECK(!zbdm_test_slot_save_pending(1));
 
     k_sleep(K_MSEC(CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS / 2));
