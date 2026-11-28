@@ -132,7 +132,7 @@ such as `config/adv360_left.conf`.
 - `&zbdm` behavior with record, stop, toggle, play, clear, and cancel commands.
 - Multiple build-time configurable slots.
 - Fixed-size per-slot storage with no heap allocation.
-- Optional Zephyr settings/NVS persistence.
+- Optional asynchronous Zephyr settings/NVS persistence on a dedicated workqueue.
 - Central-side behavior locality for split keyboards.
 - Playback cleanup that releases any keys still tracked as pressed at macro end
   or cancellation.
@@ -235,8 +235,18 @@ Available options:
   backup buffer (~`MAX_EVENTS x 8` bytes). Disable to reclaim that RAM;
   `ZBDM_CANCEL` then leaves the canceled slot empty in RAM (a previously persisted
   macro still reloads on the next boot).
-- `CONFIG_ZMK_ZBDM_PERSIST`: save slots with Zephyr settings, default
-  `y` when `CONFIG_SETTINGS` is enabled.
+- `CONFIG_ZMK_ZBDM_PERSIST`: stage slot snapshots for asynchronous saving with
+  Zephyr settings, default `y` when `CONFIG_SETTINGS` is enabled. A slot with a
+  pending generation cannot be overwritten by a new recording; clear can
+  supersede an older in-flight generation safely.
+- `CONFIG_ZMK_ZBDM_PERSIST_STACK_SIZE`: dedicated persistence workqueue stack,
+  default `1536` bytes (range `1024`-`4096`). The module also reserves one static
+  slot-sized staging buffer, independent of the configured slot count.
+- `CONFIG_ZMK_ZBDM_PERSIST_PRIORITY`: preemptible persistence thread priority,
+  default `9` when the target provides at least ten preempt priorities and `0`
+  otherwise. The build rejects values outside the target's application range.
+- `CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS`: bounded-rate retry delay after a settings
+  backend failure, default `1000` ms.
 - `CONFIG_ZMK_ZBDM_PLAYBACK_WAIT_MS`: fixed wait inserted between
   consecutive replay events, default `10`. Playback replays at this fixed
   interval rather than reproducing recorded human-speed timing.
@@ -315,14 +325,14 @@ bindings = <
 Commands:
 
 - `ZBDM_RECORD slot`: clear `slot` and start recording into it.
-- `ZBDM_STOP 0`: stop the current recording and persist it if enabled.
+- `ZBDM_STOP 0`: stop the current recording and stage persistence if enabled.
 - `ZBDM_TOGGLE slot`: stop if already recording `slot`; otherwise clear and
   record `slot`.
 - `ZBDM_PLAY slot`: replay `slot` if non-empty. While recording, this instead
   stops and saves the active recording (it does not start playback). Ignored
   while another slot is already playing.
-- `ZBDM_CLEAR slot`: stop recording/playback for `slot`, clear it, and persist the
-  empty slot if enabled.
+- `ZBDM_CLEAR slot`: stop recording/playback for `slot`, clear it, and stage the
+  empty slot for persistence if enabled.
 - `ZBDM_CANCEL 0`: cancel active recording without saving and/or stop playback,
   releasing tracked pressed keys. With `CONFIG_ZMK_ZBDM_CANCEL_RESTORE=y`
   (default) a canceled recording restores the slot's previous contents; with it
@@ -364,7 +374,7 @@ Operational warnings and errors are available through Zephyr logs
 | Slot reaches capacity | Recording automatically stops and saves the events captured so far; a warning is logged. |
 | Slot number is invalid | The command does nothing and an error is logged. |
 | Empty slot is played | Playback is a no-op; debug logging reports it when enabled. |
-| Persistence save fails | Data remains in RAM, the slot is marked pending, and the error is logged; later macro commands retry the save. |
+| Persistence save fails | Data remains in RAM, the slot stays pending, and the dedicated worker retries at a bounded rate. |
 | Recording would overwrite a slot with a pending save | Recording that slot is refused until a retry succeeds, and a warning is logged. |
 
 Behavior bindings consume command return codes, so failures are not reported as
@@ -417,8 +427,15 @@ keyboard's settings/NVS storage. Do not record passwords, recovery phrases, or
 other secrets. Clear dynamic macro slots before sharing, selling, or transferring
 hardware.
 
-Settings are written only when recording stops or a slot is cleared, not on every
-key event.
+Recording stop/capacity and clear paths only stage work. Settings writes run on a
+bounded dedicated workqueue without `zbdm_lock` or `zbdm_op_lock` held, never on
+the key-event caller, ZMK system workqueue, or ZMK low-priority workqueue. Newer
+slot generations supersede stale in-flight completions; failed generations remain
+in RAM and retry at `CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS` intervals.
+
+Persistence adds one thread stack plus one static slot-sized staging buffer. This
+keeps RAM bounded regardless of slot count while allowing different slots to
+remain pending simultaneously.
 
 For persistence, verify both options are enabled:
 
@@ -464,7 +481,8 @@ The checked-in native_sim tests under `tests/zmk-behavior-dynamic-macro` current
 - Modifier recording enabled and disabled.
 - Pressed-usage capacity and generated-event listener failures.
 - Empty playback, invalid slots, and command parameter validation.
-- Persistence parser rejection and failed-save retry behavior.
+- Persistence parser rejection, asynchronous stop/capacity staging, mutex-free
+  saves, failed-save retry, generation supersession, and multi-slot behavior.
 - Zero-delay batched playback.
 - A normal ZMK build with this module present but explicitly disabled.
 - Split central/peripheral auto-enable and link-boundary checks in CI.

@@ -61,8 +61,40 @@ config ZMK_ZBDM_PERSIST
     default y if SETTINGS
     depends on SETTINGS
     help
-      Save macro slots to Zephyr settings/NVS when recording stops or a slot is
-      cleared. Slots are loaded by the normal ZMK settings load during boot.
+      Stage macro-slot snapshots when recording stops or a slot is cleared, then
+      save them to Zephyr settings/NVS on a dedicated workqueue. Slots are loaded
+      by the normal ZMK settings load during boot. A slot with persistence pending
+      cannot be overwritten by a new recording until its latest generation saves.
+
+if ZMK_ZBDM_PERSIST
+
+config ZMK_ZBDM_PERSIST_STACK_SIZE
+    int "Persistence workqueue stack size"
+    default 1536
+    range 1024 4096
+    help
+      Stack reserved for the dedicated settings/NVS persistence workqueue.
+      Flash writes never run on ZMK's system or low-priority workqueues.
+
+config ZMK_ZBDM_PERSIST_PRIORITY
+    int "Persistence workqueue priority"
+    default 9 if NUM_PREEMPT_PRIORITIES > 9
+    default 0
+    range 0 14
+    help
+      Preemptible Zephyr thread priority for asynchronous persistence. The
+      selected value must be less than CONFIG_NUM_PREEMPT_PRIORITIES; a build
+      assertion rejects values outside the target's application range.
+
+config ZMK_ZBDM_PERSIST_RETRY_MS
+    int "Failed persistence retry delay"
+    default 1000
+    range 1 60000
+    help
+      Delay between bounded-rate retries after a settings backend failure.
+      Failed snapshots remain pending in RAM and are never silently discarded.
+
+endif # ZMK_ZBDM_PERSIST
 
 config ZMK_ZBDM_PLAYBACK_WAIT_MS
     int "Minimum playback wait in milliseconds"

@@ -23,6 +23,7 @@
 #include <dt-bindings/zmk/hid_usage_pages.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/keycode_state_changed.h>
+#include <zmk/events/zbdm_state_changed.h>
 #include <zmk/keys.h>
 
 #include "zbdm.h"
@@ -99,9 +100,31 @@ static uint8_t recording_slot;
 // buffer (~MAX_EVENTS x 8 bytes); compiled out when cancel-restore is disabled.
 static struct zbdm_slot recording_backup;
 #endif
-// Per-slot flag marking a slot whose persistence failed so it can be retried
-// instead of being silently lost on reboot. The data remains valid in slots[].
+// A pending slot cannot be overwritten by a new recording until the dedicated
+// persistence worker has saved its latest generation. Clear may intentionally
+// supersede an in-flight generation; completion checks prevent stale saves from
+// clearing the newer request.
 static bool save_pending[CONFIG_ZMK_ZBDM_SLOTS];
+#if IS_ENABLED(CONFIG_ZMK_ZBDM_PERSIST)
+static uint32_t save_generation[CONFIG_ZMK_ZBDM_SLOTS];
+static uint32_t save_retry_not_before[CONFIG_ZMK_ZBDM_SLOTS];
+static struct zbdm_slot save_snapshot;
+static uint8_t save_scan_start;
+static struct k_work_q persistence_work_q;
+static K_THREAD_STACK_DEFINE(persistence_stack, CONFIG_ZMK_ZBDM_PERSIST_STACK_SIZE);
+static void persistence_work_handler(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(persistence_work, persistence_work_handler);
+static void persistence_fallback_timer_handler(struct k_timer *timer);
+static K_TIMER_DEFINE(persistence_fallback_timer, persistence_fallback_timer_handler, NULL);
+BUILD_ASSERT(CONFIG_ZMK_ZBDM_PERSIST_PRIORITY >= 0 &&
+                 CONFIG_ZMK_ZBDM_PERSIST_PRIORITY < CONFIG_NUM_PREEMPT_PRIORITIES,
+             "dynamic macro persistence priority must be a valid preemptible priority");
+#if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
+static struct k_work_sync persistence_work_sync;
+static atomic_t test_schedule_failures;
+static atomic_t test_schedule_error;
+#endif
+#endif
 
 static struct k_work_delayable playback_work;
 static struct k_work_sync playback_work_sync;
@@ -117,6 +140,27 @@ static atomic_ptr_t cleanup_thread;
 // not then become part of the new recording.
 static atomic_t raised_event_depth;
 static atomic_ptr_t raised_event_thread;
+
+static atomic_t zbdm_state_recording;
+static atomic_t zbdm_state_playing;
+static atomic_t zbdm_state_slot;
+
+static void raise_zbdm_state_changed_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    raise_zmk_zbdm_state_changed_for_slot(atomic_get(&zbdm_state_recording),
+                                          atomic_get(&zbdm_state_playing),
+                                          atomic_get(&zbdm_state_slot));
+}
+
+K_WORK_DEFINE(raise_zbdm_state_changed_work, raise_zbdm_state_changed_work_handler);
+
+static void submit_zbdm_state_changed(bool is_recording, bool is_playing, uint8_t slot) {
+    atomic_set(&zbdm_state_recording, is_recording);
+    atomic_set(&zbdm_state_playing, is_playing);
+    atomic_set(&zbdm_state_slot, slot);
+    k_work_submit(&raise_zbdm_state_changed_work);
+}
 
 static bool in_generated_event(void) {
     return atomic_get(&raised_event_depth) &&
@@ -156,24 +200,37 @@ static bool is_modifier_event(const struct zmk_keycode_state_changed *ev) {
 }
 
 #if IS_ENABLED(CONFIG_ZMK_ZBDM_PERSIST)
-static size_t slot_settings_len(uint32_t slot) { return slot_used_len(&slots[slot]); }
-
 #if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
 static zbdm_test_save_cb_t test_save_cb;
 
 void zbdm_test_set_save_cb(zbdm_test_save_cb_t cb) { test_save_cb = cb; }
 #endif
 
-static int save_slot(uint32_t slot) {
+static uint32_t next_save_generation(uint32_t generation) {
+    generation++;
+    return generation == 0U ? 1U : generation;
+}
+
+static bool persistence_deadline_reached(uint32_t now, uint32_t deadline) {
+    return deadline == 0U || (int32_t)(now - deadline) >= 0;
+}
+
+static uint32_t persistence_retry_deadline(uint32_t now) {
+    uint32_t deadline = now + CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS;
+    return deadline == 0U ? 1U : deadline;
+}
+
+static int save_slot_snapshot(uint32_t slot, const struct zbdm_slot *snapshot) {
     char path[sizeof(ZBDM_SETTINGS_KEY "/slot_00")];
+    size_t len = slot_used_len(snapshot);
 
     snprintk(path, sizeof(path), ZBDM_SETTINGS_KEY "/" ZBDM_SETTINGS_SLOT_PREFIX "%u", slot);
 
 #if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
-    int ret = test_save_cb != NULL ? test_save_cb(path, &slots[slot], slot_settings_len(slot))
-                                   : settings_save_one(path, &slots[slot], slot_settings_len(slot));
+    int ret = test_save_cb != NULL ? test_save_cb(path, snapshot, len)
+                                   : settings_save_one(path, snapshot, len);
 #else
-    int ret = settings_save_one(path, &slots[slot], slot_settings_len(slot));
+    int ret = settings_save_one(path, snapshot, len);
 #endif
     if (ret < 0) {
         LOG_ERR("Failed to save dynamic macro slot %u: %d", slot, ret);
@@ -181,37 +238,169 @@ static int save_slot(uint32_t slot) {
 
     return ret;
 }
-#else
-static int save_slot(uint32_t slot) {
-    ARG_UNUSED(slot);
-    return 0;
+
+#if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
+static bool consume_test_schedule_failure(int *error) {
+    atomic_val_t remaining = atomic_get(&test_schedule_failures);
+    while (remaining > 0) {
+        if (atomic_cas(&test_schedule_failures, remaining, remaining - 1)) {
+            *error = (int)atomic_get(&test_schedule_error);
+            return true;
+        }
+        remaining = atomic_get(&test_schedule_failures);
+    }
+    return false;
 }
 #endif
 
-// Persist a slot, remembering it for retry if the settings backend fails so the
-// recorded data is not silently lost. Must be called with zbdm_lock
-// held.
-static int save_slot_tracked(uint32_t slot) {
-    int rc = save_slot(slot);
-    save_pending[slot] = (rc < 0);
-    return rc;
+static int persistence_reschedule(k_timeout_t delay) {
+#if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
+    int injected_error;
+    if (consume_test_schedule_failure(&injected_error)) {
+        return injected_error;
+    }
+#endif
+    return k_work_reschedule_for_queue(&persistence_work_q, &persistence_work, delay);
 }
 
-// Best-effort retry of any previously failed slot persistence, attempted
-// opportunistically when other macro operations run. Must be called with
-// zbdm_lock held. The active recording slot is skipped because
-// slots[recording_slot] holds transient in-progress data, not the intended
-// persisted contents; that slot is re-saved when its recording concludes.
-static void retry_pending_save_locked(void) {
-    for (uint8_t i = 0; i < ARRAY_SIZE(save_pending); i++) {
-        if (recording && i == recording_slot) {
-            continue;
-        }
-        if (save_pending[i] && save_slot(i) == 0) {
-            save_pending[i] = false;
-        }
+// zbdm_lock must be held. On any submission failure an independent kernel timer
+// keeps retrying the queue handoff, so pending data is never left unarmed.
+static int schedule_persistence_locked(k_timeout_t delay) {
+    int ret = persistence_reschedule(delay);
+    if (ret < 0) {
+        LOG_ERR("Failed to schedule dynamic macro persistence: %d", ret);
+        k_timer_start(&persistence_fallback_timer,
+                      K_MSEC(CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS), K_NO_WAIT);
+        return ret;
+    }
+    k_timer_stop(&persistence_fallback_timer);
+    return 0;
+}
+
+static void persistence_fallback_timer_handler(struct k_timer *timer) {
+    ARG_UNUSED(timer);
+
+    int ret = persistence_reschedule(K_NO_WAIT);
+    if (ret < 0) {
+        k_timer_start(&persistence_fallback_timer,
+                      K_MSEC(CONFIG_ZMK_ZBDM_PERSIST_RETRY_MS), K_NO_WAIT);
     }
 }
+
+static bool any_save_pending_locked(void) {
+    for (uint8_t i = 0; i < ARRAY_SIZE(save_pending); i++) {
+        if (save_pending[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Schedule the earliest eligible generation. Per-slot retry deadlines are the
+// authority: immediate work for another slot cannot make a failed generation
+// eligible before its own deadline. zbdm_lock must be held.
+static int schedule_next_persistence_locked(void) {
+    uint32_t now = k_uptime_get_32();
+    uint32_t earliest_delay = UINT32_MAX;
+    bool schedulable = false;
+
+    for (uint8_t i = 0; i < ARRAY_SIZE(save_pending); i++) {
+        if (!save_pending[i] || (recording && i == recording_slot)) {
+            continue;
+        }
+        schedulable = true;
+        if (persistence_deadline_reached(now, save_retry_not_before[i])) {
+            return schedule_persistence_locked(K_NO_WAIT);
+        }
+        uint32_t delay = save_retry_not_before[i] - now;
+        earliest_delay = MIN(earliest_delay, delay);
+    }
+
+    if (!schedulable) {
+        k_timer_stop(&persistence_fallback_timer);
+        return 0;
+    }
+    return schedule_persistence_locked(K_MSEC(earliest_delay));
+}
+
+// Stage the latest RAM value. No settings API is called from the event path or
+// while either module mutex is held.
+static int save_slot_tracked(uint32_t slot) {
+    save_generation[slot] = next_save_generation(save_generation[slot]);
+    save_retry_not_before[slot] = 0U;
+    save_pending[slot] = true;
+    return schedule_next_persistence_locked();
+}
+
+// Opportunistic retries only wake the dedicated worker; they never write flash
+// from the caller's thread or shorten a failed generation's backoff.
+static void retry_pending_save_locked(void) {
+    if (any_save_pending_locked()) {
+        (void)schedule_next_persistence_locked();
+    }
+}
+
+static void persistence_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+
+    uint32_t attempted = 0U;
+
+    for (uint8_t processed = 0U; processed < ARRAY_SIZE(save_pending); processed++) {
+        int selected = -1;
+        uint32_t generation = 0U;
+
+        k_mutex_lock(&zbdm_lock, K_FOREVER);
+        uint32_t now = k_uptime_get_32();
+        for (uint8_t offset = 0U; offset < ARRAY_SIZE(save_pending); offset++) {
+            uint8_t candidate = (save_scan_start + offset) % ARRAY_SIZE(save_pending);
+            if ((attempted & BIT(candidate)) != 0U || !save_pending[candidate] ||
+                (recording && candidate == recording_slot) ||
+                !persistence_deadline_reached(now, save_retry_not_before[candidate])) {
+                continue;
+            }
+            selected = candidate;
+            save_scan_start = (candidate + 1U) % ARRAY_SIZE(save_pending);
+            attempted |= BIT(candidate);
+            generation = save_generation[candidate];
+            copy_slot_used(&save_snapshot, &slots[candidate]);
+            break;
+        }
+        k_mutex_unlock(&zbdm_lock);
+
+        if (selected < 0) {
+            break;
+        }
+
+        // The snapshot is static and worker-owned. This call intentionally runs
+        // without zbdm_lock or zbdm_op_lock held.
+        int ret = save_slot_snapshot((uint32_t)selected, &save_snapshot);
+
+        k_mutex_lock(&zbdm_lock, K_FOREVER);
+        if (save_pending[selected] && save_generation[selected] == generation) {
+            if (ret == 0) {
+                save_pending[selected] = false;
+                save_retry_not_before[selected] = 0U;
+            } else {
+                save_retry_not_before[selected] =
+                    persistence_retry_deadline(k_uptime_get_32());
+            }
+        }
+        // A stale completion never changes the newer generation's eligibility.
+        k_mutex_unlock(&zbdm_lock);
+    }
+
+    k_mutex_lock(&zbdm_lock, K_FOREVER);
+    (void)schedule_next_persistence_locked();
+    k_mutex_unlock(&zbdm_lock);
+}
+#else
+static int save_slot_tracked(uint32_t slot) {
+    ARG_UNUSED(slot);
+    return 0;
+}
+
+static void retry_pending_save_locked(void) {}
+#endif
 
 static bool slot_has_pending_save_locked(uint32_t slot) {
     return valid_slot(slot) && save_pending[slot];
@@ -521,6 +710,7 @@ static int stop_recording_locked(bool persist) {
     uint8_t slot = recording_slot;
     recording = false;
     atomic_set(&recording_active, 0);
+    submit_zbdm_state_changed(false, playback_active, slot);
     ZBDM_LOG_DBG("Stopped dynamic macro recording slot %u with %u events", slot, slots[slot].len);
 
     return persist ? save_slot_tracked(slot) : 0;
@@ -552,22 +742,18 @@ static int zbdm_record(uint32_t slot) {
         return -EAGAIN;
     }
 
-    bool was_recording = recording;
     uint8_t previous_slot = recording_slot;
     int ret = stop_recording_locked(true);
-    if (ret < 0 && (!was_recording || previous_slot == slot)) {
-        k_mutex_unlock(&zbdm_lock);
-        return ret;
-    }
-
     if (ret < 0) {
-        // The previous slot's data is still in RAM and marked save_pending for
-        // retry. Do not fail a request to record a different slot just because
-        // persistence had a transient error; only abort when recording the same
-        // slot would overwrite the unsaved data we are trying to preserve.
-        LOG_WRN("Starting dynamic macro slot %u while save for slot %u remains "
-                "pending: %d",
+        // The previous recording is stopped and protected by its pending flag,
+        // but a failed queue handoff must never be reported as a successful
+        // transition to another slot. The independent fallback timer will keep
+        // arming persistence for the stopped slot.
+        k_mutex_unlock(&zbdm_lock);
+        LOG_WRN("Refusing to record dynamic macro slot %u after persistence scheduling for slot "
+                "%u failed: %d",
                 slot, (uint32_t)previous_slot, ret);
+        return ret;
     }
 
     k_mutex_unlock(&zbdm_lock);
@@ -588,6 +774,7 @@ static int zbdm_record(uint32_t slot) {
     recording_slot = slot;
     recording = true;
     atomic_set(&recording_active, 1);
+    submit_zbdm_state_changed(true, playback_active, slot);
 
     ZBDM_LOG_DBG("Started dynamic macro recording slot %u", slot);
     k_mutex_unlock(&zbdm_lock);
@@ -920,6 +1107,14 @@ static int zbdm_init(void) {
     k_mutex_unlock(&zbdm_lock);
 
     k_work_init_delayable(&playback_work, playback_work_handler);
+#if IS_ENABLED(CONFIG_ZMK_ZBDM_PERSIST)
+    static const struct k_work_queue_config persistence_queue_config = {
+        .name = "ZBDM Persistence Queue",
+    };
+    k_work_queue_start(&persistence_work_q, persistence_stack,
+                       K_THREAD_STACK_SIZEOF(persistence_stack),
+                       CONFIG_ZMK_ZBDM_PERSIST_PRIORITY, &persistence_queue_config);
+#endif
     return 0;
 }
 
@@ -961,7 +1156,8 @@ static int parse_settings_slot_id(const char *name, unsigned long *slot) {
 
 static int validate_loaded_slot(uint32_t slot_id, unsigned long slot, size_t len) {
     if (slots[slot_id].version != ZBDM_SETTINGS_VERSION ||
-        slots[slot_id].len > CONFIG_ZMK_ZBDM_MAX_EVENTS || len != slot_settings_len(slot_id)) {
+        slots[slot_id].len > CONFIG_ZMK_ZBDM_MAX_EVENTS ||
+        len != slot_used_len(&slots[slot_id])) {
         LOG_WRN("Ignoring invalid dynamic macro settings for slot %lu", slot);
         init_slot(slot_id);
         return -EINVAL;
@@ -1032,14 +1228,49 @@ SETTINGS_STATIC_HANDLER_DEFINE(zbdm, ZBDM_SETTINGS_KEY, NULL, zbdm_settings_set,
 
 #if IS_ENABLED(CONFIG_ZMK_ZBDM_TEST_SETTINGS)
 void zbdm_test_reset_slots(void) {
+    k_timer_stop(&persistence_fallback_timer);
+    (void)k_work_cancel_delayable_sync(&persistence_work, &persistence_work_sync);
     k_mutex_lock(&zbdm_lock, K_FOREVER);
     for (uint8_t i = 0; i < ARRAY_SIZE(slots); i++) {
         init_slot(i);
         save_pending[i] = false;
+        save_generation[i] = 0U;
+        save_retry_not_before[i] = 0U;
     }
+    save_scan_start = 0U;
     recording = false;
     atomic_set(&recording_active, 0);
+    atomic_clear(&test_schedule_failures);
+    atomic_set(&test_schedule_error, -EIO);
     k_mutex_unlock(&zbdm_lock);
+}
+
+void zbdm_test_fail_next_persistence_schedules(uint32_t count, int error) {
+    atomic_set(&test_schedule_error, error < 0 ? error : -EIO);
+    atomic_set(&test_schedule_failures, (atomic_val_t)count);
+}
+
+bool zbdm_test_slot_save_pending(uint32_t slot) {
+    if (!valid_slot(slot)) {
+        return false;
+    }
+    k_mutex_lock(&zbdm_lock, K_FOREVER);
+    bool pending = save_pending[slot];
+    k_mutex_unlock(&zbdm_lock);
+    return pending;
+}
+
+int zbdm_test_try_state_mutexes(void) {
+    int ret = k_mutex_lock(&zbdm_lock, K_NO_WAIT);
+    if (ret < 0) {
+        return ret;
+    }
+    ret = k_mutex_lock(&zbdm_op_lock, K_NO_WAIT);
+    if (ret == 0) {
+        k_mutex_unlock(&zbdm_op_lock);
+    }
+    k_mutex_unlock(&zbdm_lock);
+    return ret;
 }
 
 int zbdm_test_settings_set(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg) {
