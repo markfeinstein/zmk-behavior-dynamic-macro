@@ -22,5 +22,6 @@
 &kscan {
     rows = <1>;
     columns = <1>;
-    events = <ZMK_MOCK_PRESS(0,0,10) ZMK_MOCK_RELEASE(0,0,20)>;
+    // Mock exit must wait for asynchronous init self-tests to complete.
+    events = <ZMK_MOCK_PRESS(0,0,5000) ZMK_MOCK_RELEASE(0,0,20)>;
 };
